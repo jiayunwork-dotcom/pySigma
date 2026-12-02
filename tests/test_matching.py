@@ -1597,3 +1597,551 @@ detection:
         compiler.compile_rule(SigmaCollection.from_yaml(self.REDOS_RULE).rules[0])
         assert len(engine.patterns) == 4
         assert "(a+)+$" in engine.patterns
+
+
+class TestRevisionMode:
+    """Out-of-order ingest with revisable tentative correlation alerts.
+
+    Revision mode (``revise_correlations=True``) only accepts ``event_count`` and plain-reference
+    ``temporal_ordered`` correlation rules. Correlation results are reconciled against a replay of
+    all ingested events in canonical order (timestamp, then event id), mirroring regular matching.
+    """
+
+    EVENT_COUNT_YAML = """
+title: Base Rule
+name: base_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: "trigger"
+    condition: selection
+---
+title: Correlation
+name: correlation_rule
+status: test
+correlation:
+    type: event_count
+    rules:
+        - base_rule
+    group-by:
+        - src_ip
+    timespan: 5m
+    condition:
+        gte: 3
+"""
+
+    TEMPORAL_ORDERED_YAML = """
+title: Login Rule
+name: login_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        event: "login"
+    condition: selection
+---
+title: Access Rule
+name: access_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        event: "access"
+    condition: selection
+---
+title: Ordered Temporal Correlation
+name: ordered_corr
+status: test
+correlation:
+    type: temporal_ordered
+    rules:
+        - login_rule
+        - access_rule
+    group-by:
+        - user
+    timespan: 5m
+"""
+
+    @staticmethod
+    def _event(timestamp: datetime, data: dict) -> Event:
+        return Event(
+            timestamp=timestamp,
+            logsource=EventLogSource(category="test", product="test"),
+            data=data,
+        )
+
+    @staticmethod
+    def _matcher(yaml_str: str) -> SigmaMatcher:
+        return SigmaMatcher(SigmaCollection.from_yaml(yaml_str), revise_correlations=True)
+
+    # -- construction validation ---------------------------------------------
+
+    def test_default_mode_does_not_enable_revision(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(self.EVENT_COUNT_YAML))
+        assert matcher._revision_engine is None
+
+    def test_unsupported_correlation_type_rejected(self):
+        yaml_str = """
+title: Base Rule
+name: base_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        event: "login"
+    condition: selection
+---
+title: Value Count Correlation
+name: vc_corr
+status: test
+correlation:
+    type: value_count
+    rules:
+        - base_rule
+    group-by:
+        - src_ip
+    timespan: 5m
+    condition:
+        gte: 3
+        field: user
+"""
+        with pytest.raises(ValueError, match="not supported"):
+            SigmaMatcher(SigmaCollection.from_yaml(yaml_str), revise_correlations=True)
+
+    def test_plain_temporal_rejected(self):
+        # temporal (unordered) is not among the two supported correlation types.
+        yaml_str = self.TEMPORAL_ORDERED_YAML.replace("temporal_ordered", "temporal")
+        with pytest.raises(ValueError, match="not supported"):
+            SigmaMatcher(SigmaCollection.from_yaml(yaml_str), revise_correlations=True)
+
+    def test_extended_condition_rejected(self):
+        # temporal_ordered with an extended condition instead of a plain rules reference list.
+        yaml_str = """
+title: Login Rule
+name: login_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        event: "login"
+    condition: selection
+---
+title: Ordered Correlation
+name: ordered_corr
+status: test
+correlation:
+    type: temporal_ordered
+    condition: login_rule
+    timespan: 5m
+"""
+        with pytest.raises(ValueError, match="plain rules reference list"):
+            SigmaMatcher(SigmaCollection.from_yaml(yaml_str), revise_correlations=True)
+
+    def test_plain_rule_without_name_rejected(self):
+        yaml_str = """
+title: Unnamed Rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: "trigger"
+    condition: selection
+"""
+        with pytest.raises(ValueError, match="unique non-empty name"):
+            SigmaMatcher(SigmaCollection.from_yaml(yaml_str), revise_correlations=True)
+
+    def test_unknown_reference_rejected(self):
+        yaml_str = self.EVENT_COUNT_YAML.replace("- base_rule", "- ghost_rule")
+        with pytest.raises(ValueError):
+            SigmaMatcher(SigmaCollection.from_yaml(yaml_str), revise_correlations=True)
+
+    def test_supported_combination_accepted(self):
+        yaml_str = """
+title: Base Rule
+name: base_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: "trigger"
+        event: "login"
+    condition: selection
+---
+title: Event Count Correlation
+name: count_corr
+status: test
+correlation:
+    type: event_count
+    rules:
+        - base_rule
+    group-by:
+        - src_ip
+    timespan: 5m
+    condition:
+        gte: 3
+---
+title: Ordered Temporal Correlation
+name: ordered_corr
+status: test
+correlation:
+    type: temporal_ordered
+    rules:
+        - base_rule
+    timespan: 5m
+"""
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(yaml_str), revise_correlations=True)
+        assert len(matcher._correlation_matchers) == 2
+
+    # -- direct match APIs are blocked in revision mode ----------------------
+
+    def test_match_blocked_in_revision_mode(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        event = self._event(datetime.now(tz=timezone.utc), {"field": "trigger"})
+        with pytest.raises(ValueError, match="ingest"):
+            matcher.match(event)
+
+    def test_bulk_match_blocked_in_revision_mode(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        event = self._event(datetime.now(tz=timezone.utc), {"field": "trigger"})
+        with pytest.raises(ValueError, match="ingest"):
+            matcher.bulk_match([event])
+
+    def test_ingest_blocked_in_default_mode(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(self.EVENT_COUNT_YAML))
+        event = self._event(datetime.now(tz=timezone.utc), {"field": "trigger"})
+        with pytest.raises(ValueError, match="revise_correlations"):
+            matcher.ingest(event, "e1")
+
+    def test_advance_watermark_blocked_in_default_mode(self):
+        matcher = SigmaMatcher(SigmaCollection.from_yaml(self.EVENT_COUNT_YAML))
+        with pytest.raises(ValueError, match="revise_correlations"):
+            matcher.advance_watermark(datetime.now(tz=timezone.utc))
+
+    # -- ingest validation ----------------------------------------------------
+
+    def test_ingest_rejects_empty_or_non_string_id(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        for bad_id in ("", 123, None):
+            with pytest.raises(ValueError, match="event_id"):
+                matcher.ingest(self._event(t, {"field": "trigger"}), bad_id)  # type: ignore[arg-type]
+        assert matcher._revision_engine._events == {}
+
+    def test_ingest_rejects_duplicate_id(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        matcher.ingest(self._event(t, {"field": "trigger"}), "e1")
+        with pytest.raises(ValueError, match="already ingested"):
+            matcher.ingest(self._event(t + timedelta(seconds=1), {"field": "trigger"}), "e1")
+
+    def test_ingest_rejects_naive_timestamp(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        with pytest.raises(ValueError, match="timezone-aware"):
+            matcher.ingest(self._event(datetime(2025, 1, 1), {"field": "trigger"}), "e1")
+        assert matcher._revision_engine._events == {}
+
+    def test_ingest_rejects_non_event(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        with pytest.raises(ValueError, match="Event"):
+            matcher.ingest({"field": "trigger"}, "e1")  # type: ignore[arg-type]
+
+    def test_failed_ingest_leaves_state_unchanged(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        matcher.ingest(self._event(t, {"field": "trigger"}), "e1")
+        with pytest.raises(ValueError):
+            matcher.ingest(self._event(t + timedelta(seconds=1), {"field": "trigger"}), "e1")
+        assert sorted(matcher._revision_engine._events) == ["e1"]
+
+    # -- base hits ------------------------------------------------------------
+
+    def test_ingest_returns_base_hits_only_below_threshold(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        result = matcher.ingest(self._event(t, {"field": "trigger", "src_ip": "1.2.3.4"}), "e1")
+        assert set(result) == {"base", "upsert", "remove"}
+        assert [m.rule.name for m in result["base"]] == ["base_rule"]
+        assert result["upsert"] == {}
+        assert result["remove"] == set()
+
+    def test_ingest_base_empty_when_no_plain_rule_matches(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        result = matcher.ingest(
+            self._event(t, {"field": "something else", "src_ip": "1.2.3.4"}), "e1"
+        )
+        assert result["base"] == []
+        assert result["upsert"] == {}
+
+    def test_each_event_runs_plain_rules_only_once(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        event = self._event(t, {"field": "trigger", "src_ip": "1.2.3.4"})
+        matcher.ingest(event, "e1")
+        matcher.ingest(self._event(t + timedelta(seconds=1), {"field": "trigger"}), "e2")
+        # The stored base matches are evaluated once and reused by every replay.
+        assert len(matcher._revision_engine._base_matches["e1"]) == 1
+        assert len(matcher._revision_engine._base_matches["e2"]) == 1
+
+    # -- event_count tentative alerts and late evidence -----------------------
+
+    def test_event_count_alert_after_threshold(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        for i in range(2):
+            result = matcher.ingest(
+                self._event(t + timedelta(seconds=i), {"field": "trigger", "src_ip": "ip"}),
+                f"e{i}",
+            )
+            assert result["upsert"] == {}
+        result = matcher.ingest(
+            self._event(t + timedelta(seconds=2), {"field": "trigger", "src_ip": "ip"}), "e2"
+        )
+        assert list(result["upsert"]) == [("e2", "correlation_rule", 0)]
+
+    def test_late_event_revises_existing_alert_evidence(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        data = {"field": "trigger", "src_ip": "ip"}
+        matcher.ingest(self._event(t, data), "e1")
+        matcher.ingest(self._event(t + timedelta(seconds=30), data), "e2")
+        third = matcher.ingest(self._event(t + timedelta(seconds=60), data), "e3")
+        key = ("e3", "correlation_rule", 0)
+        assert key in third["upsert"]
+        assert matcher._revision_engine._evidence_ids(third["upsert"][key]) == (
+            "e1",
+            "e2",
+            "e3",
+        )
+
+        # A late event with an intermediate timestamp joins the window and revises the evidence.
+        revised = matcher.ingest(self._event(t + timedelta(seconds=45), data), "e-late")
+        # The late event itself reaches the threshold and the earlier alert's evidence changed.
+        assert ("e-late", "correlation_rule", 0) in revised["upsert"]
+        assert key in revised["upsert"]
+        assert matcher._revision_engine._evidence_ids(revised["upsert"][key]) == (
+            "e1",
+            "e2",
+            "e-late",
+            "e3",
+        )
+        assert revised["remove"] == set()
+
+    def test_groups_remain_isolated(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        # Group "b" only receives two events, below the threshold of three.
+        b1 = matcher.ingest(
+            self._event(t + timedelta(seconds=10), {"field": "trigger", "src_ip": "b"}), "b1"
+        )
+        b2 = matcher.ingest(
+            self._event(t + timedelta(seconds=20), {"field": "trigger", "src_ip": "b"}), "b2"
+        )
+        assert b1["upsert"] == {} and b2["upsert"] == {}
+        # Three events for group "a" fire the correlation for that group only.
+        matcher.ingest(self._event(t, {"field": "trigger", "src_ip": "a"}), "a1")
+        matcher.ingest(
+            self._event(t + timedelta(seconds=1), {"field": "trigger", "src_ip": "a"}), "a2"
+        )
+        result = matcher.ingest(
+            self._event(t + timedelta(seconds=2), {"field": "trigger", "src_ip": "a"}), "a3"
+        )
+        assert list(result["upsert"]) == [("a3", "correlation_rule", 0)]
+        match = result["upsert"][("a3", "correlation_rule", 0)]
+        assert match.group_values == {"src_ip": "a"}
+
+    # -- temporal_ordered out-of-order behavior -------------------------------
+
+    def test_temporal_ordered_fires_on_late_predecessor(self):
+        matcher = self._matcher(self.TEMPORAL_ORDERED_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        # The access event arrives first; no ordered chain exists yet.
+        first = matcher.ingest(
+            self._event(t + timedelta(minutes=2), {"event": "access", "user": "alice"}),
+            "access1",
+        )
+        assert [m.rule.name for m in first["base"]] == ["access_rule"]
+        assert first["upsert"] == {}
+
+        # The login arrives late with an earlier timestamp: the chain is now complete.
+        revised = matcher.ingest(
+            self._event(t + timedelta(minutes=1), {"event": "login", "user": "alice"}),
+            "login-late",
+        )
+        key = ("access1", "ordered_corr", 0)
+        assert list(revised["upsert"]) == [key]
+        assert matcher._revision_engine._evidence_ids(revised["upsert"][key]) == (
+            "login-late",
+            "access1",
+        )
+
+    def test_temporal_ordered_wrong_order_does_not_fire(self):
+        matcher = self._matcher(self.TEMPORAL_ORDERED_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        matcher.ingest(
+            self._event(t + timedelta(minutes=1), {"event": "access", "user": "bob"}), "b-access"
+        )
+        result = matcher.ingest(
+            self._event(t + timedelta(minutes=2), {"event": "login", "user": "bob"}), "b-login"
+        )
+        assert result["upsert"] == {}
+
+    def test_same_timestamp_sorted_by_event_id(self):
+        # Events sharing a timestamp are replayed in lexicographic event-id order.
+        matcher = self._matcher(self.TEMPORAL_ORDERED_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        # Ingest the access (id "a") before the login (id "b") at the same timestamp.
+        matcher.ingest(self._event(t, {"event": "access", "user": "u"}), "a")
+        result = matcher.ingest(self._event(t, {"event": "login", "user": "u"}), "b")
+        # Canonical order puts "a" (access) before "b" (login): the ordered rule cannot fire.
+        assert result["upsert"] == {}
+
+    # -- watermark ------------------------------------------------------------
+
+    def test_initial_watermark_is_none(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        assert matcher._revision_engine.watermark is None
+
+    def test_advance_watermark_returns_none_and_finalizes(self):
+        matcher = self._matcher(self.TEMPORAL_ORDERED_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        matcher.ingest(self._event(t, {"event": "login", "user": "alice"}), "login1")
+        result = matcher.ingest(
+            self._event(t + timedelta(minutes=1), {"event": "access", "user": "alice"}),
+            "access1",
+        )
+        key = ("access1", "ordered_corr", 0)
+        assert key in result["upsert"]
+
+        assert matcher.advance_watermark(t + timedelta(minutes=2)) is None
+        assert list(matcher._revision_engine._finalized) == [key]
+        assert matcher._revision_engine.watermark == t + timedelta(minutes=2)
+
+    def test_watermark_can_stay_in_place(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        matcher.advance_watermark(t)
+        # Equal timestamp is accepted and leaves the watermark unchanged.
+        matcher.advance_watermark(t)
+        assert matcher._revision_engine.watermark == t
+
+    def test_watermark_rejects_naive_and_backwards(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        matcher.advance_watermark(t)
+        with pytest.raises(ValueError, match="timezone-aware"):
+            matcher.advance_watermark(datetime(2025, 1, 1))
+        with pytest.raises(ValueError, match="backwards"):
+            matcher.advance_watermark(t - timedelta(seconds=1))
+
+    def test_ingest_after_watermark_must_be_later(self):
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        matcher.advance_watermark(t)
+        with pytest.raises(ValueError, match="later than the current watermark"):
+            matcher.ingest(self._event(t, {"field": "trigger", "src_ip": "ip"}), "at-watermark")
+        # Exactly one second later is accepted.
+        result = matcher.ingest(
+            self._event(t + timedelta(seconds=1), {"field": "trigger", "src_ip": "ip"}),
+            "after",
+        )
+        assert [m.rule.name for m in result["base"]] == ["base_rule"]
+
+    def test_finalized_alert_is_never_revised_or_removed(self):
+        matcher = self._matcher(self.TEMPORAL_ORDERED_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        matcher.ingest(self._event(t, {"event": "login", "user": "alice"}), "login1")
+        result = matcher.ingest(
+            self._event(t + timedelta(minutes=1), {"event": "access", "user": "alice"}),
+            "access1",
+        )
+        key = ("access1", "ordered_corr", 0)
+        assert key in result["upsert"]
+        matcher.advance_watermark(t + timedelta(minutes=2))
+
+        # More in-order activity produces a new tentative alert but cannot touch the finalized one.
+        matcher.ingest(
+            self._event(t + timedelta(minutes=3), {"event": "login", "user": "alice"}), "login2"
+        )
+        later = matcher.ingest(
+            self._event(t + timedelta(minutes=4), {"event": "access", "user": "alice"}),
+            "access2",
+        )
+        assert key not in later["upsert"]
+        assert key not in later["remove"]
+        assert key in matcher._revision_engine._finalized
+        assert ("access2", "ordered_corr", 0) in later["upsert"]
+
+    def test_early_finalized_hit_remains_evidence_for_later_alert(self):
+        # A base hit at/before the watermark stays in the correlation window for later events.
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        data = {"field": "trigger", "src_ip": "ip"}
+        matcher.ingest(self._event(t, data), "e1")
+        matcher.ingest(self._event(t + timedelta(seconds=30), data), "e2")
+        matcher.advance_watermark(t + timedelta(seconds=30))
+        # The third event after the watermark still counts the two finalized early hits.
+        result = matcher.ingest(self._event(t + timedelta(minutes=1), data), "e3")
+        key = ("e3", "correlation_rule", 0)
+        assert key in result["upsert"]
+        assert matcher._revision_engine._evidence_ids(result["upsert"][key]) == (
+            "e1",
+            "e2",
+            "e3",
+        )
+
+    # -- reconciliation against regular matching ------------------------------
+
+    def test_replay_matches_regular_streaming_matching(self):
+        # The canonical-order replay must produce exactly the alerts that regular match() emits
+        # when the same events are fed in canonical (timestamp, id) order.
+        yaml_str = self.TEMPORAL_ORDERED_YAML
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        # Deliberately out-of-order ingest sequence.
+        ingested = [
+            ("access1", t + timedelta(minutes=2), {"event": "access", "user": "alice"}),
+            ("login-late", t + timedelta(minutes=1), {"event": "login", "user": "alice"}),
+            ("login2", t + timedelta(minutes=3), {"event": "login", "user": "alice"}),
+            ("access2", t + timedelta(minutes=4), {"event": "access", "user": "alice"}),
+        ]
+        revision_matcher = self._matcher(yaml_str)
+        for event_id, timestamp, data in ingested:
+            revision_matcher.ingest(self._event(timestamp, data), event_id)
+        replayed = set(revision_matcher._revision_engine._replay())
+
+        regular = SigmaMatcher(SigmaCollection.from_yaml(yaml_str))
+        expected: set[tuple[str, str, int]] = set()
+        for event_id, timestamp, data in sorted(ingested, key=lambda item: (item[1], item[0])):
+            outputs = regular.match(self._event(timestamp, data))
+            for output in outputs:
+                if output.rule.name == "ordered_corr":
+                    expected.add((event_id, output.rule.name, 0))
+        assert replayed == expected
+        assert ("access1", "ordered_corr", 0) in expected
+        assert ("access2", "ordered_corr", 0) in expected
+
+    def test_replay_uses_inclusive_window_both_ends(self):
+        # An event exactly one timespan before the triggering event is still inside the window.
+        matcher = self._matcher(self.EVENT_COUNT_YAML)
+        t = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        data = {"field": "trigger", "src_ip": "ip"}
+        matcher.ingest(self._event(t, data), "e1")
+        matcher.ingest(self._event(t + timedelta(minutes=2, seconds=30), data), "e2")
+        result = matcher.ingest(self._event(t + timedelta(minutes=5), data), "e3")
+        # t and t+5m are exactly 5 minutes apart: the inclusive window retains all three events.
+        assert ("e3", "correlation_rule", 0) in result["upsert"]

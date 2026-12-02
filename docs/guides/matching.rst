@@ -278,3 +278,97 @@ Two constructor parameters control memory use for correlation state:
   correlation match to avoid unbounded memory growth on high-cardinality rules.
 * ``max_correlation_state`` (default ``None``, unlimited) — limits the total number of
   entries retained in the sliding window per group key.
+
+Revision Mode for Out-of-Order Events
+-------------------------------------
+
+Security logs frequently arrive late, after events that actually happened later. The regular
+:meth:`~sigma.matching.SigmaMatcher.match` API is purely streaming and cannot revise an alert
+once it has been emitted. Revision mode (``revise_correlations=True``) instead accepts events in
+any arrival order and keeps correlation alerts *tentative* until a watermark finalizes them.
+
+.. code-block:: python
+
+    matcher = SigmaMatcher(collection, revise_correlations=True)
+
+    result = matcher.ingest(event, event_id="event-0001")
+
+Construction restrictions
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Revision mode supports a deliberately bounded set of correlations so that replaying the event
+history always reproduces the regular matching semantics:
+
+* Only ``event_count`` and ``temporal_ordered`` correlation rules are allowed.
+* Correlation rules must use a plain ``rules`` reference list (not an extended boolean
+  ``condition`` expression).
+* Every plain rule must have a unique non-empty ``name``, and every correlation reference must
+  resolve to such a named plain rule.
+
+Any violation raises :class:`ValueError` while constructing the matcher. In revision mode the
+streaming :meth:`~sigma.matching.SigmaMatcher.match` and
+:meth:`~sigma.matching.SigmaMatcher.bulk_match` methods also raise :class:`ValueError`; use
+:meth:`~sigma.matching.SigmaMatcher.ingest` instead. When the flag is left at its default
+(``False``) the matcher behaves exactly as before.
+
+Ingesting events
+~~~~~~~~~~~~~~~~
+
+:meth:`~sigma.matching.SigmaMatcher.ingest` takes an :class:`~sigma.matching.Event` and an
+``event_id``. The id must be a non-empty string that is unique within the matcher, and the event
+timestamp must be timezone-aware and later than the current watermark (no watermark exists
+before the first advance). Every invalid call raises :class:`ValueError` and leaves the stored
+state untouched.
+
+Each accepted event is evaluated against the plain rules exactly once. The method returns a
+mapping with three entries:
+
+* ``base`` — the list of plain-rule :class:`~sigma.matching.SigmaMatch` objects fired by this
+  event (the immediate, authoritative base hits).
+* ``upsert`` — a mapping of *alert key* to correlation
+  :class:`~sigma.matching.SigmaMatch`, containing alerts that are new or whose supporting
+  evidence changed. An alert key is a
+  ``(triggering event id, correlation rule name, index)`` tuple; indices are numbered from zero
+  per triggering event and correlation rule.
+* ``remove`` — the set of alert keys that no longer exist after reconciliation.
+
+Evidence is compared by the ordered sequence of event ids, so an alert is only reported in
+``upsert`` when it is genuinely new or its evidence changed.
+
+.. code-block:: python
+
+    result = matcher.ingest(event, event_id="event-0002")
+
+    for base_match in result["base"]:
+        print(f"base hit: {base_match.rule.name}")
+    for key, alert in result["upsert"].items():
+        triggering_event_id, rule_name, index = key
+        print(f"alert {key}: {len(alert.events)} evidence events")
+    for key in result["remove"]:
+        print(f"withdrawn alert: {key}")
+
+How reconciliation works
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+After every ingest, all stored events are ordered canonically — by timestamp, and for equal
+timestamps by event id in lexicographic order — and replayed through the regular matching
+machinery. This makes the regular semantics the single source of truth: the same group-by
+grouping, sliding windows that include both endpoints, and the ``max_events_per_match`` evidence
+cap apply. An early base hit therefore stays valid evidence for a later event as long as it
+remains inside the correlation window.
+
+Watermarks and finalized alerts
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:meth:`~sigma.matching.SigmaMatcher.advance_watermark` advances the watermark to a
+timezone-aware timestamp (passing the current value keeps it in place; moving backwards raises
+:class:`ValueError`). Every alert whose triggering event is not later than the watermark is
+*finalized*: it can no longer be updated or withdrawn, and it never appears in ``upsert`` or
+``remove`` again. Finalized events still feed correlation windows, so early hits remain
+evidence for alerts triggered after the watermark. No correlation decisions are made any more
+for points in time that have been finalized.
+
+.. code-block:: python
+
+    matcher.advance_watermark(datetime(2025, 1, 1, 12, 5, tzinfo=timezone.utc))
+

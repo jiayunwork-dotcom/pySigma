@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
 from typing import Any, Iterable, Self
 
 from sigma.collection import SigmaCollection
@@ -9,6 +10,11 @@ from sigma.matching.compiler import MatchCompiler
 from sigma.matching.correlation_matcher import SigmaCorrelationRuleMatcher
 from sigma.matching.event import Event, EventLogSource
 from sigma.matching.match import SigmaMatch
+from sigma.matching.revision import (
+    CorrelationRevisionEngine,
+    IngestResult,
+    validate_revision_collection,
+)
 from sigma.matching.rule_matcher import SigmaRuleMatcher
 from sigma.policy import SigmaPolicy
 from sigma.processing.pipeline import ProcessingPipeline
@@ -31,6 +37,7 @@ class SigmaMatcher:
         max_events_per_match: int | None = 100,
         max_correlation_state: int | None = None,
         policy: SigmaPolicy | None = None,
+        revise_correlations: bool = False,
     ) -> None:
         # Policy resolution: explicit policy > pipeline policy > global default policy.
         if policy is None and pipeline is not None:
@@ -75,20 +82,34 @@ class SigmaMatcher:
                     for name in rule.condition.get_referenced_rules():
                         self._correlation_map[name].append(cm)
 
+        # Revision mode: out-of-order ingest with revisable tentative correlation alerts.
+        self._revise_correlations = revise_correlations
+        self._revision_engine: CorrelationRevisionEngine | None = None
+        if revise_correlations:
+            validate_revision_collection(self)
+            self._revision_engine = CorrelationRevisionEngine(self)
+
     @property
     def rule_matchers(self) -> list[SigmaRuleMatcher]:
         """Matchers of all (non-correlation) rules of the collection in collection order."""
         return list(self._all_rule_matchers)
 
-    def match(self, event: Event) -> list[SigmaMatch]:
-        """Match a single event against all relevant rules. Returns list of matches."""
-        matchers = self.get_matchers(event.logsource)
+    def match_base_rules(self, event: Event) -> list[SigmaMatch]:
+        """Evaluate the plain (non-correlation) rules of the collection against one event."""
         matches: list[SigmaMatch] = []
-
-        for rm in matchers:
+        for rm in self.get_matchers(event.logsource):
             result = rm.matches(event)
             if result is not None:
                 matches.append(result)
+        return matches
+
+    def match(self, event: Event) -> list[SigmaMatch]:
+        """Match a single event against all relevant rules. Returns list of matches."""
+        if self._revise_correlations:
+            raise ValueError(
+                "match() is not available in revision mode; use ingest(event, event_id) instead"
+            )
+        matches = self.match_base_rules(event)
 
         # Route matches to correlation matchers
         correlation_matches: list[SigmaMatch] = []
@@ -103,10 +124,61 @@ class SigmaMatcher:
 
     def bulk_match(self, events: Iterable[Event]) -> list[SigmaMatch]:
         """Match multiple events, returning all matches. Processes sequentially for ordering."""
+        if self._revise_correlations:
+            raise ValueError(
+                "bulk_match() is not available in revision mode; use ingest(event, event_id) "
+                "for each event instead"
+            )
         all_matches: list[SigmaMatch] = []
         for event in events:
             all_matches.extend(self.match(event))
         return all_matches
+
+    def ingest(self, event: Event, event_id: str) -> IngestResult:
+        """Ingest one event in revision mode and reconcile its correlation alerts.
+
+        The event is stored under ``event_id``, which must be a non-empty string unique within
+        this matcher. The event timestamp must be timezone-aware and later than the current
+        watermark (there is no watermark initially). Any violation raises :class:`ValueError`
+        and leaves the stored state unchanged.
+
+        Each accepted event is evaluated against the plain rules exactly once. Afterwards all
+        stored events are replayed in canonical order (timestamp, then event id) to recompute
+        the correlation alerts, and the differences against the previously reported alerts are
+        returned:
+
+        * ``base``: list of plain-rule :class:`~sigma.matching.match.SigmaMatch` objects fired
+          by this event.
+        * ``upsert``: mapping of alert key to the new or evidence-changed
+          :class:`~sigma.matching.match.SigmaMatch`. A key is a
+          ``(triggering event id, correlation rule name, index)`` tuple, with indices numbered
+          from zero per triggering event and correlation rule.
+        * ``remove``: set of alert keys that no longer exist after the replay.
+
+        Alerts whose triggering event is not later than the watermark are finalized and never
+        appear in ``upsert`` or ``remove`` again.
+        """
+        if self._revision_engine is None:
+            raise ValueError(
+                "ingest() is only available in revision mode; construct the SigmaMatcher with "
+                "revise_correlations=True"
+            )
+        return self._revision_engine.ingest(event, event_id)
+
+    def advance_watermark(self, timestamp: datetime) -> None:
+        """Advance the revision-mode watermark to ``timestamp`` and finalize alerts up to it.
+
+        ``timestamp`` must be a timezone-aware :class:`~datetime.datetime`. Passing the current
+        watermark again keeps it in place; moving it backwards raises :class:`ValueError`.
+        Alerts whose triggering event is not later than the watermark are finalized and can no
+        longer be updated or withdrawn. Always returns ``None``.
+        """
+        if self._revision_engine is None:
+            raise ValueError(
+                "advance_watermark() is only available in revision mode; construct the "
+                "SigmaMatcher with revise_correlations=True"
+            )
+        self._revision_engine.advance_watermark(timestamp)
 
     def get_matchers(self, logsource: EventLogSource) -> list[SigmaRuleMatcher]:
         """

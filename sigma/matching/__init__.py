@@ -1,12 +1,15 @@
 from sigma.matching.event import Event, EventLogSource
 from sigma.matching.match import SigmaMatch
 from sigma.matching.matcher import SigmaMatcher
+from sigma.matching.revision import IngestResult, RevisionKey
 from sigma.matching.rule_matcher import SigmaRuleMatcher
 from sigma.matching.correlation_matcher import SigmaCorrelationRuleMatcher
 
 __all__ = [
     "Event",
     "EventLogSource",
+    "IngestResult",
+    "RevisionKey",
     "SigmaMatch",
     "SigmaMatcher",
     "SigmaRuleMatcher",

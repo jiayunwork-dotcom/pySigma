@@ -57,6 +57,23 @@ SigmaCorrelationRuleMatcher
    :undoc-members:
    :show-inheritance:
 
+Revision Mode
+-------------
+
+Revision mode (``SigmaMatcher(collection, revise_correlations=True)``) supports out-of-order
+event ingest with revisable tentative correlation alerts. See
+:doc:`/guides/matching` for a step-by-step introduction.
+
+.. autoclass:: sigma.matching.revision.IngestResult
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: sigma.matching.revision.CorrelationRevisionEngine
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 Internal Components
 -------------------
 
