@@ -168,6 +168,49 @@ Applying filters explicitly
    to a single rule. It modifies the rule in place and returns it, or returns the rule unchanged
    if the filter doesn't apply to it.
 
+Atomic Batches and Published Versions
+-------------------------------------
+
+The default :meth:`~sigma.collection.SigmaCollection.apply_filters` behavior applies the given
+filters to the rule objects in place and in the given order. If a later filter raises while the
+batch is being processed, the modifications made by earlier filters (and by earlier rules) are
+already present in the collection.
+
+Pass ``atomic=True`` to apply a whole filter batch as a single transaction:
+
+.. code-block:: python
+
+    try:
+        rules.apply_filters([filter_one, filter_two, filter_three], atomic=True)
+    except Exception:
+        # The batch had no effect. Rules reached by position, name or UUID and
+        # the references of correlation rules still belong to the previous
+        # version. The original exception is propagated unchanged.
+        raise
+
+    # A successful call always returns None and publishes exactly one new
+    # collection version; rules.version has increased by one.
+
+The atomic path evaluates the batch on a private, self-contained copy of the current rule graph
+and publishes the result only after every filter has been processed successfully. On success:
+
+* the original rule order, names and UUIDs are preserved;
+* lookups with ``collection[position]``, ``collection[name]``, ``collection[UUID]`` and the
+  ``ids_to_rules`` / ``names_to_rules`` indexes resolve to the rules of the published version;
+* the rule references held by correlation rules (including aliases and extended conditions)
+  point at the copied rules of that version;
+* exactly one version is published per successful batch, even when none of the filters matches a
+  rule.
+
+Atomic batches on the same collection are serialized by an internal lock. Two overlapping atomic
+batches with overlapping targets therefore always leave the collection in a state that can be
+explained as the two complete calls having run one after the other in some order. A
+:class:`~sigma.matching.SigmaMatcher` pins one published version when it is constructed and keeps
+matching and reporting against that version while the collection moves on; see
+:doc:`matching` for the matching-side semantics and a worked example. The default
+``atomic=False`` call keeps the historical in-place behavior, including partial application when a
+batch fails.
+
 Filters with Several Detections
 -------------------------------
 

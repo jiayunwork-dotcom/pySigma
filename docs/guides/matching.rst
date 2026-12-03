@@ -36,6 +36,7 @@ Load a rule collection, construct a :class:`~sigma.matching.SigmaMatcher`, and c
 
     rules_yaml = """
     title: Suspicious PowerShell Encoded Command
+    name: suspicious_powershell
     status: test
     logsource:
         category: process_creation
@@ -127,13 +128,14 @@ before matching:
 
 .. code-block:: python
 
-    from sigma.processing.pipeline import ProcessingPipeline
+    from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
     from sigma.processing.transformations import FieldMappingTransformation
-    from sigma.processing.conditions import LogsourceCondition
 
     pipeline = ProcessingPipeline(
-        transformations=[
-            FieldMappingTransformation({"CommandLine": "process.command_line"}),
+        [
+            ProcessingItem(
+                FieldMappingTransformation({"CommandLine": "process.command_line"})
+            )
         ]
     )
 
@@ -146,6 +148,83 @@ before matching:
     )
 
     matches = matcher.match(event)
+
+The pipeline is applied to a private copy of the rules pinned by this matcher, so it never
+modifies the collection itself or the rules used by another ``SigmaMatcher``, even when that
+matcher was constructed from the same collection with a different pipeline.
+
+Rule Versions and Updating a Collection
+----------------------------------------
+
+A :class:`~sigma.matching.SigmaMatcher` fixes one *published version* of its collection at
+construction time. It takes a private, self-contained snapshot of the rule graph, so for the
+whole lifetime of the matcher:
+
+* events are matched against the conditions of that version, and every
+  :class:`~sigma.matching.SigmaMatch` reports the rule objects of that same version;
+* the rule references of correlation rules in a match (``match.rule.rules[...].rule`` and the
+  pinned base rules) point at the rules actually used for the evaluation;
+* updating the collection afterwards — publishing an atomic filter batch or applying filters with
+  the legacy in-place call — cannot change the matcher's behavior or mutate matches that were
+  already returned.
+
+The number of the pinned version is available as :attr:`SigmaMatcher.pinned_version
+<sigma.matching.SigmaMatcher.pinned_version>`, and the current published version of a collection
+as :attr:`SigmaCollection.version <sigma.collection.SigmaCollection.version>`.
+
+Atomic filter batches (``collection.apply_filters(filters, atomic=True)``, see
+:doc:`filters`) publish exactly one new version on success and nothing on failure:
+
+* a matcher created before a successful update keeps matching the old conditions and reporting
+  the old rules;
+* a matcher created after the update returns uses the latest published version;
+* a failed atomic batch is never visible to any matcher — existing matchers keep working and new
+  matchers still receive the complete previous version;
+* construction racing with a publication receives either the complete old or the complete new
+  graph, because version pinning and publication are serialized by the collection lock.
+
+The following example combines the pieces: an existing matcher keeps firing on an event that a
+new filter excludes, while a matcher built after the atomic update no longer matches it.
+
+.. code-block:: python
+
+    from sigma.filters import SigmaFilter
+    from sigma.matching import SigmaMatcher
+
+    matcher_old = SigmaMatcher(collection)          # pins version 0
+
+    exclude_admin = SigmaFilter.from_yaml("""
+    title: Exclude administrator events
+    logsource:
+        category: process_creation
+        product: windows
+    filter:
+      rules:
+        - suspicious_powershell
+      selection:
+          User: admin
+      condition: not selection
+    """)
+
+    # All filters in the batch succeed or the collection stays at version 0.
+    collection.apply_filters([exclude_admin], atomic=True)
+    assert collection.version == 1
+
+    admin_event = Event(
+        timestamp=datetime.now(timezone.utc),
+        logsource=EventLogSource(category="process_creation", product="windows"),
+        data={
+            "CommandLine": "powershell.exe -EncodedCommand dABlAHMAdAA=",
+            "User": "admin",
+        },
+    )
+
+    matcher_old.match(admin_event)   # still matches the original rule
+    matcher_new = SigmaMatcher(collection)  # pins version 1
+    matcher_new.match(admin_event)   # []: the filter now excludes this event
+
+    # A match returned by matcher_old before the update keeps its original
+    # rule and conditions even though collection.rules now holds version 1.
 
 Regular Expressions and Security Policy
 ---------------------------------------

@@ -44,9 +44,23 @@ class SigmaMatcher:
             policy = pipeline.policy
         self._compiler = MatchCompiler(policy=policy)
 
-        # Apply pipeline if provided
+        # Pin one complete published version of the collection for the lifetime
+        # of this matcher. ``pin_version`` returns a private deep copy of the
+        # rule graph: this matcher keeps matching and reporting against the
+        # conditions it was constructed with even if the collection publishes
+        # another atomic batch or applies filters in place later, and matches
+        # already returned keep referencing these stable rule objects. The copy
+        # is self-contained, so correlation references point at the same
+        # pinned plain rules.
+        self._pinned_version: int
+        self._pinned_rules: list[SigmaRule | SigmaCorrelationRule]
+        self._pinned_version, self._pinned_rules = collection.pin_version()
+
+        # Apply the pipeline only to this matcher's private copy. The collection
+        # and matchers constructed from it (including other SigmaMatcher
+        # instances with their own pipelines) are never mutated.
         if pipeline is not None:
-            for rule in collection.rules:
+            for rule in self._pinned_rules:
                 pipeline.apply(rule)
 
         # Build dispatch table and correlation matchers
@@ -58,7 +72,7 @@ class SigmaMatcher:
         self._correlation_map: dict[str, list[SigmaCorrelationRuleMatcher]] = defaultdict(list)
         self._correlation_matchers: list[SigmaCorrelationRuleMatcher] = []
 
-        for rule in collection.rules:
+        for rule in self._pinned_rules:
             if isinstance(rule, SigmaRule):
                 rm = SigmaRuleMatcher(rule, self._compiler)
                 self._all_rule_matchers.append(rm)
@@ -88,6 +102,17 @@ class SigmaMatcher:
         if revise_correlations:
             validate_revision_collection(self)
             self._revision_engine = CorrelationRevisionEngine(self)
+
+    @property
+    def pinned_version(self) -> int:
+        """
+        Number of the collection version pinned at construction.
+
+        The matcher evaluates and reports against this version for its whole
+        lifetime; later filter batches published by the collection do not affect
+        it.
+        """
+        return self._pinned_version
 
     @property
     def rule_matchers(self) -> list[SigmaRuleMatcher]:

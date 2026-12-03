@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import threading
 from collections.abc import Iterable, Iterator
 from dataclasses import InitVar, dataclass, field
 from functools import reduce
@@ -44,6 +46,12 @@ class SigmaCollection:
     names_to_rules: dict[str, SigmaRule | SigmaCorrelationRule] = field(
         init=False, repr=False, hash=False, compare=False
     )
+    # Serializes atomic batch publication and matcher version pinning so that
+    # concurrent batches are linearizable and a constructor never observes a
+    # half-published rule graph.
+    _version_lock: threading.RLock = field(init=False, repr=False, compare=False)
+    # Monotonic number of the currently published version; the initial graph is 0.
+    _version_number: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(
         self: Self,
@@ -54,6 +62,8 @@ class SigmaCollection:
         """
         Map rule identifiers to rules and resolve rule references in correlation rules.
         """
+        self._version_lock = threading.RLock()
+        self._version_number = 0
         self.ids_to_rules = {}
         self.names_to_rules = {}
         for rule in init_rules:
@@ -74,18 +84,114 @@ class SigmaCollection:
         if resolve_references:
             self.resolve_rule_references()
 
-    def apply_filters(self: Self, filters: list[SigmaFilter]) -> None:
+    @property
+    def version(self: Self) -> int:
         """
-        Apply filters on each rule and replace the rule with the filtered rule
+        Number of the currently published rule version.
+
+        A collection starts at version ``0``. Every successful
+        :meth:`apply_filters` call with ``atomic=True`` publishes exactly one new
+        version. Filter calls with the default ``atomic=False`` keep the
+        historical in-place behavior and do not publish a new version.
         """
-        self.rules = [
+        return self._version_number
+
+    def pin_version(
+        self: Self,
+    ) -> tuple[int, list[SigmaRule | SigmaCorrelationRule]]:
+        """
+        Pin the currently published version and return a private deep copy of its rules.
+
+        The copy is a self-contained rule graph: resolved rule references in
+        correlation rules and back-references point inside the copy. Callers
+        (notably :class:`~sigma.matching.SigmaMatcher`) can therefore match and
+        report against this exact version without being affected by later
+        atomic publications or in-place filter applications. The version
+        number and the graph are read under the collection lock, so a caller
+        racing with a publication receives either the complete previous or the
+        complete new version.
+        """
+        with self._version_lock:
+            return self._version_number, copy.deepcopy(self.rules)
+
+    def apply_filters(self: Self, filters: list[SigmaFilter], *, atomic: bool = False) -> None:
+        """
+        Apply filters on each rule and replace the rule with the filtered rule.
+
+        Filters are processed in the given order. Whether a filter applies to a
+        rule is decided exactly as before: the target must be a plain Sigma
+        rule (correlation rules themselves are skipped), the filter log source
+        must contain the rule log source, and the filter ``rules`` field
+        (``any`` or a rule id/name reference) must identify the rule.
+
+        :param filters: Filters to apply, in the given order.
+        :param atomic: When ``True``, the whole batch is evaluated on a private
+            copy of the current published version and the result is published as
+            one new version only after every filter has been processed
+            successfully. If any filter raises, the original exception is
+            propagated unchanged and the batch has no effect on rules looked up
+            by position, name or UUID or on correlation references: the
+            collection remains at the previous version. Overlapping atomic
+            batches on the same collection are serialized by the collection
+            lock, so their final state is always explainable as the two complete
+            calls executed in some order. On success exactly one version is
+            published; rule order, names and UUIDs are preserved and correlation
+            references of the new version point to its rules. When ``False`` (the
+            default), filters are applied in place with the historical behavior:
+            modifications made before a later failure remain in the collection.
+        :return: Always ``None``.
+        """
+        if not atomic:
+            with self._version_lock:
+                self.rules = self._apply_filters_to_rules(filters, self.rules)
+            return None
+
+        with self._version_lock:
+            # Build the candidate from a private, self-contained copy of the
+            # published graph. Deep copy keeps correlation rule references and
+            # back-references consistent with the copied rules; if anything
+            # raises below the candidate is simply discarded and the published
+            # version (self.rules and the id/name indexes) is untouched.
+            candidate_rules = copy.deepcopy(self.rules)
+            candidate_rules = self._apply_filters_to_rules(filters, candidate_rules)
+            self._publish_version(candidate_rules)
+        return None
+
+    @staticmethod
+    def _apply_filters_to_rules(
+        filters: list[SigmaFilter],
+        rules: list[SigmaRule | SigmaCorrelationRule],
+    ) -> list[SigmaRule | SigmaCorrelationRule]:
+        """
+        Run an ordered filter batch over a rule list with the legacy application semantics.
+        """
+        return [
             reduce(
                 lambda r, f: f.apply_on_rule(r) if isinstance(r, SigmaRule) else r,
                 filters,
                 rule,
             )
-            for rule in self.rules
+            for rule in rules
         ]
+
+    def _publish_version(self: Self, rules: list[SigmaRule | SigmaCorrelationRule]) -> None:
+        """
+        Publish a complete rule graph as the current version and rebuild the identifier indexes.
+
+        The caller must hold :attr:`_version_lock`. Exactly one version number
+        is consumed per publication.
+        """
+        ids_to_rules: dict[UUID, SigmaRule | SigmaCorrelationRule] = {}
+        names_to_rules: dict[str, SigmaRule | SigmaCorrelationRule] = {}
+        for rule in rules:
+            if rule.id is not None:
+                ids_to_rules[rule.id] = rule
+            if rule.name is not None:
+                names_to_rules[rule.name] = rule
+        self.rules = rules
+        self.ids_to_rules = ids_to_rules
+        self.names_to_rules = names_to_rules
+        self._version_number += 1
 
     def resolve_rule_references(self: Self) -> None:
         """

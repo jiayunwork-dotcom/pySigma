@@ -1,11 +1,15 @@
 """Tests for the sigma.matching module."""
 
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from sigma.collection import SigmaCollection
+from sigma.filters import SigmaFilter
 from sigma.matching import Event, EventLogSource, SigmaMatch, SigmaMatcher, SigmaRuleMatcher
+from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
+from sigma.processing.transformations import FieldMappingTransformation
 
 
 @pytest.fixture
@@ -2145,3 +2149,385 @@ correlation:
         result = matcher.ingest(self._event(t + timedelta(minutes=5), data), "e3")
         # t and t+5m are exactly 5 minutes apart: the inclusive window retains all three events.
         assert ("e3", "correlation_rule", 0) in result["upsert"]
+
+
+class TestMatcherVersioning:
+    """SigmaMatcher pins one published collection version at construction.
+
+    The matcher matches and reports against that version for its whole
+    lifetime: later atomic filter batches publish new versions that existing
+    matchers never see, failed batches are invisible everywhere, and a
+    pipeline passed to a matcher only transforms its private rule snapshot.
+    """
+
+    ADMIN_FILTER_YAML = """
+title: Exclude administrator accounts
+logsource:
+    category: process_creation
+    product: windows
+filter:
+  rules:
+    - test_rule
+  selection:
+      User: admin
+  condition: not selection
+"""
+
+    CORRELATION_YAML = """
+title: Base Rule
+name: base_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: "trigger"
+    condition: selection
+---
+title: Event Count Correlation
+name: correlation_rule
+status: test
+correlation:
+    type: event_count
+    rules:
+        - base_rule
+    group-by:
+        - src_ip
+    timespan: 5m
+    condition:
+        gte: 2
+"""
+
+    @staticmethod
+    def _correlation_filter_yaml(marker_user: str, detection_name: str) -> str:
+        return f"""
+title: Exclude {marker_user} accounts
+logsource:
+    category: test
+    product: test
+filter:
+  rules:
+    - base_rule
+  {detection_name}:
+      User: {marker_user}
+  condition: not {detection_name}
+"""
+
+    @staticmethod
+    def _event(data: dict, logsource: EventLogSource | None = None) -> Event:
+        return Event(
+            timestamp=datetime.now(tz=timezone.utc),
+            logsource=logsource or EventLogSource(category="process_creation", product="windows"),
+            data=data,
+        )
+
+    @classmethod
+    def _correlation_event(cls, data: dict, timestamp: datetime | None = None) -> Event:
+        return Event(
+            timestamp=timestamp or datetime.now(tz=timezone.utc),
+            logsource=EventLogSource(category="test", product="test"),
+            data=data,
+        )
+
+    def test_matcher_keeps_pinned_version_and_reports_its_rules(self, simple_collection):
+        matcher = SigmaMatcher(simple_collection)
+        assert matcher.pinned_version == 0
+
+        user_event = self._event({"CommandLine": "C:\\tools\\mimikatz.exe", "User": "alice"})
+        first_matches = matcher.match(user_event)
+        assert len(first_matches) == 1
+        captured_match = first_matches[0]
+        assert captured_match.rule.name == "test_rule"
+        # The reported rule reflects the conditions actually used (original).
+        assert captured_match.rule.detection.condition[0] == "selection"
+        assert captured_match.rule is matcher.rule_matchers[0].rule
+
+        admin_event = self._event({"CommandLine": "C:\\tools\\mimikatz.exe", "User": "admin"})
+        assert len(matcher.match(admin_event)) == 1
+
+        # Publish an atomic filter batch that excludes admin events.
+        admin_filter = SigmaFilter.from_yaml(self.ADMIN_FILTER_YAML)
+        assert simple_collection.apply_filters([admin_filter], atomic=True) is None
+        assert simple_collection.version == 1
+
+        # The existing matcher still matches and reports the OLD version:
+        # the admin event fires under the old condition...
+        assert len(matcher.match(admin_event)) == 1
+        # ...and the already returned SigmaMatch keeps its original rule.
+        assert captured_match.rule.detection.condition[0] == "selection"
+        assert captured_match.rule is matcher.rule_matchers[0].rule
+        # New matches from the same old matcher reference the same pinned rule.
+        again = matcher.match(user_event)
+        assert len(again) == 1
+        assert again[0].rule is captured_match.rule
+
+        # A matcher constructed after the update uses the latest published version.
+        new_matcher = SigmaMatcher(simple_collection)
+        assert new_matcher.pinned_version == 1
+        assert new_matcher.match(admin_event) == []
+        new_user_matches = new_matcher.match(user_event)
+        assert len(new_user_matches) == 1
+        new_rule = new_matcher.rule_matchers[0].rule
+        assert new_rule is new_user_matches[0].rule
+        assert new_rule.detection.condition[0] != "selection"
+        assert "_filt_" in new_rule.detection.condition[0]
+        # The collection itself queries the new published version too.
+        assert simple_collection["test_rule"].detection.condition[0] == (
+            new_rule.detection.condition[0]
+        )
+
+    def test_failed_atomic_batch_is_invisible_to_existing_and_new_matchers(self, simple_collection):
+        existing = SigmaMatcher(simple_collection)
+        admin_event = self._event({"CommandLine": "C:\\tools\\mimikatz.exe", "User": "admin"})
+        assert len(existing.match(admin_event)) == 1
+
+        class _BoomFilter(SigmaFilter):
+            def apply_on_rule(self, rule):  # type: ignore[override]
+                raise RuntimeError("batch boom")
+
+        good_filter = SigmaFilter.from_yaml(self.ADMIN_FILTER_YAML)
+        bad_filter = _BoomFilter.from_yaml(self.ADMIN_FILTER_YAML)
+
+        with pytest.raises(RuntimeError, match="batch boom"):
+            simple_collection.apply_filters([good_filter, bad_filter], atomic=True)
+
+        assert simple_collection.version == 0
+        # Existing matcher keeps matching the complete old version.
+        assert len(existing.match(admin_event)) == 1
+        assert existing.rule_matchers[0].rule.detection.condition[0] == "selection"
+        # A matcher constructed after the failed batch also sees the old version.
+        fresh = SigmaMatcher(simple_collection)
+        assert fresh.pinned_version == 0
+        assert len(fresh.match(admin_event)) == 1
+        assert fresh.rule_matchers[0].rule.detection.condition[0] == "selection"
+        assert not [
+            name
+            for name in fresh.rule_matchers[0].rule.detection.detections
+            if name.startswith("_filt_")
+        ]
+
+    def test_pipeline_passed_to_matcher_only_transforms_its_snapshot(self, simple_collection):
+        pipeline = ProcessingPipeline(
+            [ProcessingItem(FieldMappingTransformation({"CommandLine": "process.command_line"}))]
+        )
+        piped_matcher = SigmaMatcher(simple_collection, pipeline=pipeline)
+
+        mapped_event = self._event(
+            {"process.command_line": "C:\\tools\\mimikatz.exe", "User": "alice"}
+        )
+        assert len(piped_matcher.match(mapped_event)) == 1
+        # The piped matcher evaluates the mapped field name, not the original.
+        assert (
+            piped_matcher.match(
+                self._event({"CommandLine": "C:\\tools\\mimikatz.exe", "User": "alice"})
+            )
+            == []
+        )
+        # Its rules are private copies, not the collection's rule objects.
+        assert piped_matcher.rule_matchers[0].rule is not simple_collection.rules[0]
+
+        # The collection query and a matcher without pipeline are unaffected.
+        detection_item = (
+            simple_collection.rules[0].detection.detections["selection"].detection_items[0]
+        )
+        assert detection_item.field == "CommandLine"
+        plain_matcher = SigmaMatcher(simple_collection)
+        assert len(plain_matcher.match(self._event({"CommandLine": "mimikatz.exe"}))) == 1
+        assert plain_matcher.match(self._event({"process.command_line": "mimikatz.exe"})) == []
+
+    def test_pipelines_of_two_matchers_do_not_interfere(self, simple_collection):
+        pipeline_cmd = ProcessingPipeline(
+            [ProcessingItem(FieldMappingTransformation({"CommandLine": "process.command_line"}))]
+        )
+        pipeline_short = ProcessingPipeline(
+            [ProcessingItem(FieldMappingTransformation({"CommandLine": "cmdline"}))]
+        )
+        matcher_cmd = SigmaMatcher(simple_collection, pipeline=pipeline_cmd)
+        matcher_short = SigmaMatcher(simple_collection, pipeline=pipeline_short)
+
+        assert len(matcher_cmd.match(self._event({"process.command_line": "mimikatz"}))) == 1
+        assert matcher_cmd.match(self._event({"cmdline": "mimikatz"})) == []
+        assert len(matcher_short.match(self._event({"cmdline": "mimikatz"}))) == 1
+        assert matcher_short.match(self._event({"process.command_line": "mimikatz"})) == []
+
+        # The shared collection rule still carries the original field name.
+        detection_item = (
+            simple_collection.rules[0].detection.detections["selection"].detection_items[0]
+        )
+        assert detection_item.field == "CommandLine"
+
+    def test_correlation_match_reports_pinned_references_after_update(self):
+        collection = SigmaCollection.from_yaml(self.CORRELATION_YAML)
+        matcher = SigmaMatcher(collection)
+        now = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        admin_data = {"field": "trigger", "src_ip": "1.2.3.4", "User": "admin"}
+
+        matcher.match(self._correlation_event(admin_data, now))
+        second = matcher.match(self._correlation_event(admin_data, now))
+        base_match = next(m for m in second if m.rule.name == "base_rule")
+        correlation_match = next(m for m in second if m.rule.name == "correlation_rule")
+
+        pinned_base = matcher.rule_matchers[0].rule
+        assert base_match.rule is pinned_base
+        # The correlation alert's rule and its resolved references belong to the
+        # pinned version and reflect the conditions in use.
+        assert correlation_match.rule is matcher._correlation_matchers[0].rule
+        assert correlation_match.rule.rules[0].rule is pinned_base
+        assert pinned_base.detection.condition[0] == "selection"
+
+        # Publish two atomic filter batches excluding admin and service users.
+        collection.apply_filters(
+            [SigmaFilter.from_yaml(self._correlation_filter_yaml("admin", "selection_admin"))],
+            atomic=True,
+        )
+        collection.apply_filters(
+            [SigmaFilter.from_yaml(self._correlation_filter_yaml("svc", "selection_service"))],
+            atomic=True,
+        )
+        assert collection.version == 2
+
+        # The already returned correlation alert still reports the old version's
+        # rule graph; later publications cannot mutate it.
+        assert correlation_match.rule.rules[0].rule.detection.condition[0] == "selection"
+        assert base_match.rule.detection.condition[0] == "selection"
+        assert correlation_match.rule.rules[0].rule is pinned_base
+
+        # A new matcher uses version 2: admin and svc events are both excluded,
+        # while ordinary users still drive the correlation.
+        new_matcher = SigmaMatcher(collection)
+        assert new_matcher.pinned_version == 2
+        for user in ("admin", "svc"):
+            blocked = new_matcher.match(
+                self._correlation_event(
+                    {"field": "trigger", "src_ip": "1.2.3.4", "User": user}, now
+                )
+            )
+            assert not [m for m in blocked if m.rule.name == "base_rule"]
+
+        user_data = {"field": "trigger", "src_ip": "1.2.3.4", "User": "alice"}
+        new_matcher.match(self._correlation_event(user_data, now))
+        triggered = new_matcher.match(self._correlation_event(user_data, now))
+        new_correlation = next(m for m in triggered if m.rule.name == "correlation_rule")
+        new_pinned_base = new_matcher.rule_matchers[0].rule
+        assert new_correlation.rule.rules[0].rule is new_pinned_base
+        assert new_pinned_base.detection.condition[0] != "selection"
+        # Two filter clauses were published in two batches.
+        assert (
+            len(
+                [name for name in new_pinned_base.detection.detections if name.startswith("_filt_")]
+            )
+            == 2
+        )
+
+    def test_construction_racing_publication_gets_complete_version(self, simple_collection):
+        gate_started = threading.Event()
+        gate_release = threading.Event()
+        errors: list[BaseException] = []
+
+        class _GatedFilter(SigmaFilter):
+            def apply_on_rule(self, rule):  # type: ignore[override]
+                gate_started.set()
+                assert gate_release.wait(timeout=10)
+                return super().apply_on_rule(rule)
+
+        gated_filter = _GatedFilter.from_yaml(self.ADMIN_FILTER_YAML)
+
+        def update() -> None:
+            try:
+                simple_collection.apply_filters([gated_filter], atomic=True)
+            except BaseException as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        updater = threading.Thread(target=update)
+        updater.start()
+        assert gate_started.wait(timeout=10)
+
+        # The batch is mid-flight while holding the collection lock. A matcher
+        # constructor starting now must wait for publication and then receive
+        # the complete new version (never a torn graph).
+        constructed: dict[str, SigmaMatcher] = {}
+
+        def construct() -> None:
+            constructed["matcher"] = SigmaMatcher(simple_collection)
+
+        constructor = threading.Thread(target=construct)
+        constructor.start()
+        constructor.join(timeout=0.5)
+        assert constructor.is_alive()  # blocked on the version lock
+
+        gate_release.set()
+        updater.join(timeout=10)
+        constructor.join(timeout=10)
+        assert not updater.is_alive() and not constructor.is_alive()
+        assert errors == []
+
+        matcher = constructed["matcher"]
+        assert matcher.pinned_version == 1
+        assert simple_collection.version == 1
+        # The constructor linearized after the publication: it uses the new rules.
+        assert matcher.match(self._event({"CommandLine": "mimikatz.exe", "User": "admin"})) == []
+
+    def test_concurrent_construction_during_updates_stays_version_consistent(self):
+        simple = SigmaCollection.from_yaml("""
+title: Test Rule
+name: test_rule
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: "mimikatz"
+    condition: selection
+""")
+
+        def marker_filter(index: int) -> SigmaFilter:
+            return SigmaFilter.from_yaml(f"""
+title: Marker {index}
+logsource:
+    category: process_creation
+    product: windows
+filter:
+  rules:
+    - test_rule
+  marker_{index}:
+      User: excl{index}
+  condition: not marker_{index}
+""")
+
+        filters = [marker_filter(i) for i in range(1, 6)]
+        errors: list[BaseException] = []
+        stop = threading.Event()
+
+        def construct() -> None:
+            try:
+                while not stop.is_set():
+                    matcher = SigmaMatcher(simple)
+                    version = matcher.pinned_version
+                    rule = matcher.rule_matchers[0].rule
+                    filter_count = len(
+                        [name for name in rule.detection.detections if name.startswith("_filt_")]
+                    )
+                    assert filter_count == version
+                    for index in range(1, 6):
+                        hits = matcher.match(
+                            self._event({"CommandLine": "mimikatz", "User": f"excl{index}"})
+                        )
+                        if version >= index:
+                            assert hits == []
+                        else:
+                            assert len(hits) == 1
+            except BaseException as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=construct) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for filter_ in filters:
+            simple.apply_filters([filter_], atomic=True)
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=30)
+            assert not thread.is_alive()
+        assert errors == []
+        assert simple.version == 5

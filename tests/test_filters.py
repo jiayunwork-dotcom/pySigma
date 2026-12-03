@@ -1,5 +1,6 @@
 import copy
 import re
+import threading
 import uuid
 from pathlib import Path
 from typing import Callable
@@ -7,7 +8,7 @@ from typing import Callable
 import pytest
 
 from sigma.collection import SigmaCollection
-from sigma.correlations import SigmaRuleReference
+from sigma.correlations import SigmaCorrelationRule, SigmaRuleReference
 from sigma.exceptions import (
     SigmaLogsourceError,
     SigmaDetectionError,
@@ -1092,3 +1093,353 @@ def test_sigmafilter_collect_errors_false_raises():
     """Without collect_errors the first recognized error is raised as a SigmaError."""
     with pytest.raises(SigmaLogsourceError):
         SigmaFilter.from_dict({"title": "Test"}, collect_errors=False)
+
+
+# ---------------------------------------------------------------------------
+# Atomic filter batches and published collection versions
+# ---------------------------------------------------------------------------
+
+
+class _FailingFilter(SigmaFilter):
+    """A filter that always fails while being applied.
+
+    It is parsed through the normal ``from_yaml`` path so it carries a valid
+    log source and filter section; only ``apply_on_rule`` is replaced.
+    """
+
+    failure_message = "intentional filter failure"
+
+    def apply_on_rule(self, rule):  # type: ignore[override]
+        raise RuntimeError(self.failure_message)
+
+
+_ATOMIC_TWO_RULES_YAML = """
+title: Concurrent Rule
+name: concurrent_rule
+id: 22222222-2222-2222-2222-222222222222
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: "mimikatz"
+    condition: selection
+"""
+
+
+def _marker_filter(marker: str) -> SigmaFilter:
+    return SigmaFilter.from_yaml(f"""
+title: Marker filter {marker}
+logsource:
+    category: process_creation
+    product: windows
+filter:
+  rules:
+    - concurrent_rule
+  marker_{marker}:
+      User: {marker}
+  condition: not marker_{marker}
+""")
+
+
+def test_apply_filters_atomic_returns_none_and_publishes_one_version(
+    sigma_filter, rule_collection, test_backend
+):
+    collection = rule_collection
+    original_rule = collection.rules[0]
+
+    assert collection.apply_filters([sigma_filter], atomic=True) is None
+    # One successful batch publishes exactly one version.
+    assert collection.version == 1
+
+    assert test_backend.convert(collection) == [
+        '(EventID=4625 or EventID2=4624) and not User startswith "adm_"'
+    ]
+
+    new_rule = collection.rules[0]
+    # Atomic application is copy-on-write: the published rule is a new object.
+    assert new_rule is not original_rule
+    # Original order, name and UUID are preserved.
+    assert [rule.name for rule in collection.rules] == ["failed_login"]
+    assert new_rule.id == uuid.UUID("6f3e2987-db24-4c78-a860-b4f4095a7095")
+    # Lookups by position, name and UUID all resolve to the published version.
+    assert collection[0] is new_rule
+    assert collection["failed_login"] is new_rule
+    assert collection[uuid.UUID("6f3e2987-db24-4c78-a860-b4f4095a7095")] is new_rule
+    assert collection["6f3e2987-db24-4c78-a860-b4f4095a7095"] is new_rule
+    assert collection.ids_to_rules[new_rule.id] is new_rule
+    assert collection.names_to_rules["failed_login"] is new_rule
+
+    # A second successful batch publishes exactly one more version and the
+    # indexes follow the new graph again.
+    second_filter = SigmaFilter.from_yaml(_ANY_FILTER_YAML)
+    assert collection.apply_filters([second_filter], atomic=True) is None
+    assert collection.version == 2
+    second_rule = collection.rules[0]
+    assert second_rule is not new_rule
+    assert collection["failed_login"] is second_rule
+    assert any(name.startswith("_filt_") for name in second_rule.detection.detections)
+
+
+def test_apply_filters_atomic_failure_rolls_back_rule_lookups(
+    sigma_filter, rule_collection, test_backend
+):
+    collection = rule_collection
+    rule = collection.rules[0]
+    rule_id = rule.id
+
+    failing_filter = _FailingFilter.from_yaml(_ANY_FILTER_YAML)
+    with pytest.raises(RuntimeError, match=_FailingFilter.failure_message) as exc_info:
+        # The valid first filter would mutate the candidate; the failing second
+        # filter aborts the batch. The original exception must propagate.
+        collection.apply_filters([sigma_filter, failing_filter], atomic=True)
+    assert type(exc_info.value) is RuntimeError
+
+    # No version was published and the published graph is the original one.
+    assert collection.version == 0
+    assert collection.rules == [rule]
+    assert collection.rules[0] is rule
+    assert rule.detection.condition[0] == "selection"
+    assert not [name for name in rule.detection.detections if name.startswith("_filt_")]
+
+    # Lookups by position, name and UUID return the untouched original rule.
+    assert collection[0] is rule
+    assert collection["failed_login"] is rule
+    assert collection[rule_id] is rule
+    assert collection[str(rule_id)] is rule
+    assert collection.ids_to_rules[rule_id] is rule
+    assert collection.names_to_rules["failed_login"] is rule
+
+    # Conversion sees the unfiltered rule, not the partial batch.
+    assert test_backend.convert(collection) == ["EventID=4625 or EventID2=4624"]
+
+
+def test_apply_filters_atomic_failure_rolls_back_correlation_references(
+    sigma_filter, event_count_correlation_rule
+):
+    collection = event_count_correlation_rule
+    plain_rule = collection.rules[0]
+    correlation_rule = next(
+        rule for rule in collection.rules if isinstance(rule, SigmaCorrelationRule)
+    )
+    assert correlation_rule.rules[0].rule is plain_rule
+
+    failing_filter = _FailingFilter.from_yaml(_ANY_FILTER_YAML)
+    with pytest.raises(RuntimeError, match=_FailingFilter.failure_message):
+        collection.apply_filters([sigma_filter, failing_filter], atomic=True)
+
+    assert collection.version == 0
+    assert collection.rules[0] is plain_rule
+    # The correlation's resolved reference still points at the original rule.
+    assert correlation_rule.rules[0].rule is plain_rule
+    assert correlation_rule.referenced_rules[0].rule is plain_rule
+    assert plain_rule.detection.condition[0] == "selection"
+    assert not [name for name in plain_rule.detection.detections if name.startswith("_filt_")]
+    assert collection["failed_logon"] is plain_rule
+
+
+def test_apply_filters_atomic_success_rebinds_correlation_references(
+    sigma_filter, event_count_correlation_rule, test_backend
+):
+    collection = event_count_correlation_rule
+    plain_before = collection.rules[0]
+
+    assert collection.apply_filters([sigma_filter], atomic=True) is None
+    assert collection.version == 1
+
+    # Atomic publication replaces the graph with a new version; fetch the
+    # correlation rule from the published collection.
+    plain_after = collection.rules[0]
+    correlation_after = next(
+        rule for rule in collection.rules if isinstance(rule, SigmaCorrelationRule)
+    )
+    assert plain_after is not plain_before
+    # Original order (referenced plain rule first, unnamed correlation second)
+    # and identity metadata are preserved.
+    assert [rule.name for rule in collection.rules] == ["failed_logon", None]
+    assert plain_after.id == plain_before.id
+    assert plain_after.name == plain_before.name
+
+    # Every associated reference of the published version points to its rules.
+    assert correlation_after.rules[0].rule is plain_after
+    assert correlation_after.referenced_rules[0].rule is plain_after
+    assert collection["failed_logon"] is plain_after
+    # The published rule carries the rewritten filter clause in its condition.
+    assert re.search(
+        r"\(selection\) and \(not _filt_[a-z]{10}_selection\)", plain_after.detection.condition[0]
+    )
+
+    assert test_backend.convert(collection) == [
+        'EventID=4625 and not User startswith "adm_"\n'
+        "| aggregate window=5min count() as event_count by TargetUserName, "
+        "TargetDomainName, mappedB\n"
+        "| where event_count >= 10"
+    ]
+
+
+def test_apply_filters_atomic_processes_filters_in_given_order(test_backend):
+    filter_1 = SigmaFilter.from_yaml(f"""
+title: Filter 1
+{_FILTER_LOGSOURCE}
+filter:
+{_FILTER_RULES}
+  selection_admin:
+      User|startswith: 'adm_'
+  condition: not 1 of selection_*
+""")
+    filter_2 = SigmaFilter.from_yaml(f"""
+title: Filter 2
+{_FILTER_LOGSOURCE}
+filter:
+{_FILTER_RULES}
+  selection_service:
+      User|startswith: 'srv_'
+  condition: not 1 of selection_*
+""")
+    collection = SigmaCollection.from_yaml(_RULE_YAML)
+
+    collection.apply_filters([filter_1, filter_2], atomic=True)
+
+    assert test_backend.convert(collection) == [
+        'EventID=4625 and not User startswith "adm_" and not User startswith "srv_"'
+    ]
+    # The clause order mirrors the filter order. Each wildcard condition is
+    # rewritten to its own prefixed pattern; map the ordered prefixes back to
+    # the marker detection names copied into the rule.
+    condition = collection.rules[0].detection.condition[0]
+    ordered_prefixes = re.findall(r"(_filt_[a-z]{10})_selection_\*", condition)
+    assert len(ordered_prefixes) == 2
+    prefix_to_marker: dict[str, str] = {}
+    for detection_name in collection.rules[0].detection.detections:
+        match = re.fullmatch(r"(_filt_[a-z]{10})_selection_(admin|service)", detection_name)
+        if match:
+            prefix_to_marker[match.group(1)] = match.group(2)
+    assert [prefix_to_marker[prefix] for prefix in ordered_prefixes] == [
+        "admin",
+        "service",
+    ]
+
+
+def test_apply_filters_atomic_noop_batch_still_publishes_one_version(rule_collection):
+    collection = rule_collection
+    # A filter for a different product never applies to the Windows rule.
+    non_matching_filter = SigmaFilter.from_yaml(
+        _ANY_FILTER_YAML.replace("product: windows", "product: linux")
+    )
+
+    assert collection.apply_filters([non_matching_filter], atomic=True) is None
+
+    assert collection.version == 1
+    assert collection.rules[0].detection.condition[0] == "selection"
+    assert not [
+        name for name in collection.rules[0].detection.detections if name.startswith("_filt_")
+    ]
+
+
+def test_apply_filters_non_atomic_keeps_historical_partial_behavior(sigma_filter, rule_collection):
+    collection = rule_collection
+    failing_filter = _FailingFilter.from_yaml(_ANY_FILTER_YAML)
+
+    with pytest.raises(RuntimeError, match=_FailingFilter.failure_message):
+        # Default (atomic=False) preserves the original in-place semantics:
+        # the first filter's modifications stay even though the batch fails.
+        collection.apply_filters([sigma_filter, failing_filter])
+
+    assert collection.version == 0
+    rule = collection.rules[0]
+    assert rule.detection.condition[0] != "selection"
+    assert any(name.startswith("_filt_") for name in rule.detection.detections)
+
+
+def test_apply_filters_atomic_concurrent_batches_are_serializable(test_backend):
+    collection = SigmaCollection.from_yaml(_ATOMIC_TWO_RULES_YAML)
+    filter_a = _marker_filter("alpha")
+    filter_b = _marker_filter("beta")
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def worker(filter_: SigmaFilter) -> None:
+        try:
+            barrier.wait(timeout=10)
+            assert collection.apply_filters([filter_], atomic=True) is None
+        except BaseException as exc:  # pragma: no cover - collected and asserted below
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(filter_a,)),
+        threading.Thread(target=worker, args=(filter_b,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert errors == []
+    # Two complete batches, one published version per successful batch.
+    assert collection.version == 2
+    rule = collection.rules[0]
+    assert len([name for name in rule.detection.detections if name.startswith("_filt_")]) == 2
+
+    # The final clause order is exactly one of the two complete call orders.
+    markers = re.findall(r"_filt_[a-z]{10}_marker_(alpha|beta)", rule.detection.condition[0])
+    assert markers in (["alpha", "beta"], ["beta", "alpha"])
+
+    # Both filters' exclusions are present in the converted query.
+    query = test_backend.convert(collection)[0]
+    assert 'User="alpha"' in query
+    assert 'User="beta"' in query
+
+
+def test_atomic_filter_update_keeps_matcher_and_alerts_on_consistent_version(
+    sigma_filter, event_count_correlation_rule
+):
+    """The filter and correlation fixtures drive a SigmaMatcher through an atomic update.
+
+    The pre-update matcher keeps matching and reporting the original rule after
+    the batch is published; a matcher built afterwards evaluates the filtered
+    version and its ``SigmaMatch.rule`` carries the new condition.
+    """
+    from datetime import datetime, timezone
+
+    from sigma.matching import Event, EventLogSource, SigmaMatcher
+
+    collection = event_count_correlation_rule
+    matcher = SigmaMatcher(collection)
+    assert matcher.pinned_version == 0
+    assert matcher.rule_matchers[0].rule.name == "failed_logon"
+
+    now = datetime.now(tz=timezone.utc)
+    logsource = EventLogSource(category="process_creation", product="windows")
+    admin_event = Event(
+        timestamp=now,
+        logsource=logsource,
+        data={"EventID": 4625, "User": "adm_alice", "TargetUserName": "adm_alice"},
+    )
+
+    old_matches = matcher.match(admin_event)
+    old_base_match = next(m for m in old_matches if m.rule.name == "failed_logon")
+    assert old_base_match.rule.detection.condition[0] == "selection"
+    assert old_base_match.rule is matcher.rule_matchers[0].rule
+
+    assert collection.apply_filters([sigma_filter], atomic=True) is None
+    assert collection.version == 1
+
+    # The existing matcher still evaluates and reports the pinned old version.
+    assert len(matcher.match(admin_event)) == 1
+    assert old_base_match.rule.detection.condition[0] == "selection"
+    assert old_base_match.rule is matcher.rule_matchers[0].rule
+
+    # A new matcher uses the published filtered version: the adm_ user is excluded.
+    new_matcher = SigmaMatcher(collection)
+    assert new_matcher.pinned_version == 1
+    assert new_matcher.match(admin_event) == []
+
+    normal_event = Event(
+        timestamp=now,
+        logsource=logsource,
+        data={"EventID": 4625, "User": "bob", "TargetUserName": "bob"},
+    )
+    new_matches = new_matcher.match(normal_event)
+    assert len(new_matches) == 1
+    assert new_matches[0].rule is new_matcher.rule_matchers[0].rule
+    assert "_filt_" in new_matches[0].rule.detection.condition[0]
