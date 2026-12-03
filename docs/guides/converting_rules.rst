@@ -181,6 +181,101 @@ By default, conversion raises exceptions on errors. You can collect errors inste
    for rule, error in backend.errors:
        print(f"Error converting '{rule.title}': {error}")
 
+Preparing Field Export Lists
+----------------------------
+
+When one set of rules is distributed to several environments whose allowed field names
+differ, the processing pipeline (field mappings, prefixes/suffixes, ...) can be run once
+and the per-environment field restrictions applied later.
+:meth:`~sigma.conversion.base.Backend.prepare_field_export` returns a
+:class:`~sigma.conversion.field_export.FieldExportPlan` whose
+:meth:`~sigma.conversion.field_export.FieldExportPlan.render` method can be called
+repeatedly with different blocked source field sets:
+
+.. code-block:: python
+
+   from sigma.backends.test import TextQueryTestBackend
+   from sigma.collection import SigmaCollection
+   from sigma.processing.pipeline import ProcessingPipeline, ProcessingItem
+   from sigma.processing.transformations import FieldMappingTransformation
+
+   pipeline = ProcessingPipeline(
+       [
+           ProcessingItem(
+               FieldMappingTransformation(
+                   {"PrivateId": "PID", "PublicId": "Pub"}
+               )
+           )
+       ]
+   )
+   backend = TextQueryTestBackend(pipeline)
+   collection = SigmaCollection.from_yaml(
+       """
+       title: Field export example
+       logsource:
+           category: test_category
+           product: test_product
+       fields:
+           - PrivateId
+           - PublicId
+       detection:
+           sel:
+               Other: value
+           condition: sel
+       """
+   )
+
+   # The pipeline is applied exactly once per rule, during preparation.
+   plan = backend.prepare_field_export(collection)
+
+   # Empty set (or None): no restriction, output equals backend.convert(...).
+   output, errors = plan.render(set())
+
+   # Environment that must not export the source field "PrivateId".
+   output, errors = plan.render({"PrivateId"})
+   # The fields projection now contains only ["Pub"]; the query is unchanged because
+   # PrivateId occurs only in the fields list here.
+
+The blocked list is a **set of non-empty strings**, compared case sensitively; an empty set
+or ``None`` disables restriction. Any other parameter shape raises
+:class:`sigma.exceptions.SigmaFieldExportError`.
+
+Provenance is tracked per occurrence for the three field-name channels: detection item
+left-hand sides, field references (the right side of ``field|fieldref: other``) and the
+``fields`` projection. The recorded source is the name before processing, or the name an
+occurrence was added with. A mapping that splits one field into several branches lets every
+branch inherit the source; distinct occurrences renamed to the same final name keep their
+own source; occurrences deleted by a transformation do not count.
+
+Rendering only inspects the conditions that are actually converted. If any condition operand
+(left-hand field or field reference) originates from a blocked source, the whole rule fails
+with :class:`~sigma.exceptions.SigmaFieldExportError` and the conversion callback is not
+called for that rule's queries. If a blocked source occurs only in the ``fields``
+projection, every projection entry whose **final name** equals that blocked occurrence's
+final name is removed; the order and duplicate multiplicity of the remaining entries are
+preserved.
+
+``render`` always returns ``(output, errors)`` with the same output format as
+:meth:`~sigma.conversion.base.Backend.convert` (including the configured output format and
+callbacks with the usual ``(rule, output_format, index, cond, result)`` signature). When the
+backend was created with ``collect_errors=True``, blocked (or otherwise failing) rules are
+recorded as ``(rule, exception)`` in the returned ``errors`` list and rendering continues
+with the remaining rules; otherwise the first error is raised.
+
+A plan can be rendered alternatingly with different lists, and renders are isolated: each
+render works on its own copy of the prepared rule, so mutating ``rule.fields`` inside a
+callback does not affect other renders, and a callback may even call ``plan.render(...)``
+again (nested export). After preparation, changes to the input collection or to the
+pipeline configuration do not affect the plan.
+
+Preparation only supports the built-in field mapping (including prefix mapping), field name
+prefix/suffix transformations, detection item deletion, fields add/remove/replace and
+``set_state``. Any other processing step (e.g. value replacements, added conditions,
+placeholders) or a correlation rule in the collection raises
+:class:`~sigma.exceptions.SigmaFieldExportError` at preparation time. The ordinary
+:meth:`~sigma.conversion.base.Backend.convert` entry point is unaffected and keeps its
+existing behavior.
+
 Converting Individual Rules
 ---------------------------
 

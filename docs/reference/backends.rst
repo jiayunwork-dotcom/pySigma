@@ -20,6 +20,16 @@ TextQueryBackend
    :undoc-members:
    :show-inheritance:
 
+Field Export Plans
+------------------
+
+.. autoclass:: sigma.conversion.field_export.FieldExportPlan
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autofunction:: sigma.conversion.field_export.validate_blocked_source_fields
+
 ConversionState
 ---------------
 

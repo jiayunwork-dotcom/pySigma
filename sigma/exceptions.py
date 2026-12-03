@@ -115,6 +115,34 @@ class SigmaFeatureNotSupportedByBackendError(SigmaError):
     pass
 
 
+class SigmaFieldExportError(SigmaError):
+    """
+    Field export preparation or rendering is not possible.
+
+    Raised when a field export plan encounters a processing step or rule type it does not
+    support, when the blocked source field list has an invalid shape, or when a rule contains
+    a converted condition operand that originates from a blocked source field.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        rule: "SigmaRuleBase | None" = None,
+        source: SigmaRuleLocation | None = None,
+        **kwargs: dict[str, Any],
+    ) -> None:
+        self.rule = rule
+        if source is None and rule is not None:
+            source = getattr(rule, "source", None)
+        super().__init__(*args, source=source, **kwargs)
+
+    def __str__(self) -> str:
+        message = super().__str__()
+        if self.rule is not None:
+            return message + " in rule " + str(self.rule)
+        return message
+
+
 class SigmaModifierError(SigmaError):
     """Error in Sigma rule value modifier"""
 

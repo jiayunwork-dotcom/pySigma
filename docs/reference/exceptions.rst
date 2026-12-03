@@ -48,6 +48,10 @@ Backend and Conversion Exceptions
 .. autoclass:: sigma.exceptions.SigmaFeatureNotSupportedByBackendError
    :show-inheritance:
 
+.. autoclass:: sigma.exceptions.SigmaFieldExportError
+   :members:
+   :show-inheritance:
+
 Pipeline and Processing Exceptions
 ------------------------------------
 

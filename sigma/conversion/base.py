@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections import ChainMap, defaultdict
 from contextlib import contextmanager
 from itertools import pairwise
-from typing import Any, Callable, ClassVar, Iterator, cast
+from typing import Any, Callable, ClassVar, Iterator, Mapping, cast
 
 from typing import Self
 
@@ -63,6 +63,7 @@ from sigma.types import (
     SpecialChars,
     TimestampPart,
 )
+from sigma.conversion.field_export import FieldExportPlan
 
 
 class Backend(ABC):
@@ -265,45 +266,14 @@ class Backend(ABC):
             error_state = "applying processing pipeline on"
             self.last_processing_pipeline.apply(rule)  # 1. Apply transformations
 
-            # 2. Convert conditions
+            # 2. Convert conditions and 3. finalize generated queries
             error_state = "converting"
-            states: list[ConversionState] = [
-                ConversionState(processing_state=dict(self.last_processing_pipeline.state))
-                for _ in rule.detection.parsed_condition
-            ]
-            queries = []
-            for index, cond in enumerate(rule.detection.parsed_condition):
-                state = states[index]
-                result = self.convert_condition(cond.parsed, state)
-                if result is not None:
-                    result = self.finish_query(rule, result, state)
-                if callback is not None:
-                    result = callback(rule, output_format, index, cond, result)
-                if result is not None:
-                    queries.append(result)
-
-            error_state = "finalizing query for"
-            # 3. Postprocess generated query if not part of a correlation rule
-            finalized_queries = (
-                [
-                    self.finalize_query(
-                        rule,
-                        query,
-                        index,
-                        states[index],
-                        output_format or self.default_format,
-                    )
-                    for index, query in enumerate(queries)
-                ]
-                if self.finalize_correlation_subqueries or not rule._backreferences
-                else queries
+            return self.convert_processed_rule(
+                rule,
+                output_format,
+                callback,
+                self.last_processing_pipeline.state,
             )
-            rule.set_conversion_result(finalized_queries)
-            rule.set_conversion_states(states)
-            if rule._output:
-                return finalized_queries
-            else:
-                return []
         except SigmaError as e:
             if self.collect_errors:
                 self.errors.append((rule, e))
@@ -319,6 +289,118 @@ class Backend(ABC):
             else:
                 e.args = (e.args[0] + msg,)
             raise
+
+    def convert_processed_rule(
+        self,
+        rule: SigmaRule,
+        output_format: str | None = None,
+        callback: (
+            Callable[[SigmaRule | SigmaCorrelationRule, str | None, int, Any, Any], Any] | None
+        ) = None,
+        processing_state: Mapping[str, Any] | None = None,
+    ) -> list[Any]:
+        """
+        Convert a rule whose processing pipeline has already been applied.
+
+        This is the conversion tail of :meth:`convert_rule` (condition conversion, callback
+        invocation, query finishing and per-query finalization). It does not apply the
+        processing pipeline again. The pipeline state captured after the single pipeline run
+        is passed as *processing_state*; if omitted, the current pipeline state is used.
+
+        Args:
+            rule: The already processed Sigma rule to convert
+            output_format: The output format to use for conversion
+            callback: Optional callback function with the same signature and semantics as
+                the callback parameter of :meth:`convert`
+            processing_state: Pipeline state snapshot used to initialize conversion states
+
+        Returns:
+            List of converted queries
+        """
+        # 2. Convert conditions
+        states: list[ConversionState] = [
+            ConversionState(
+                processing_state=dict(
+                    processing_state
+                    if processing_state is not None
+                    else self.last_processing_pipeline.state
+                )
+            )
+            for _ in rule.detection.parsed_condition
+        ]
+        queries = []
+        for index, cond in enumerate(rule.detection.parsed_condition):
+            state = states[index]
+            result = self.convert_condition(cond.parsed, state)
+            if result is not None:
+                result = self.finish_query(rule, result, state)
+            if callback is not None:
+                result = callback(rule, output_format, index, cond, result)
+            if result is not None:
+                queries.append(result)
+
+        # 3. Postprocess generated query if not part of a correlation rule
+        finalized_queries = (
+            [
+                self.finalize_query(
+                    rule,
+                    query,
+                    index,
+                    states[index],
+                    output_format or self.default_format,
+                )
+                for index, query in enumerate(queries)
+            ]
+            if self.finalize_correlation_subqueries or not rule._backreferences
+            else queries
+        )
+        rule.set_conversion_result(finalized_queries)
+        rule.set_conversion_states(states)
+        if rule._output:
+            return finalized_queries
+        else:
+            return []
+
+    def prepare_field_export(
+        self,
+        rule_collection: SigmaCollection,
+        output_format: str | None = None,
+    ) -> "FieldExportPlan":
+        """
+        Prepare a reusable field export plan for a rule collection.
+
+        The effective processing pipeline (backend, user and output-format pipelines) is
+        initialized and applied exactly once per rule while recording the source of every
+        field-name occurrence in detection item left sides, field references and the
+        ``fields`` projection. The returned
+        :class:`~sigma.conversion.field_export.FieldExportPlan` can be rendered repeatedly
+        with different blocked source field sets via
+        :meth:`~sigma.conversion.field_export.FieldExportPlan.render`; the pipeline is not
+        run again and later changes to the collection or pipeline do not affect the plan.
+
+        Only the built-in field mapping (including prefix mapping), field name prefix/suffix
+        transformations, detection item deletion, fields add/remove/replace and set_state
+        processing steps are supported. Correlation rules in the collection and any other
+        processing step cause a :class:`sigma.exceptions.SigmaFieldExportError` at preparation
+        time.
+
+        Args:
+            rule_collection: Collection of Sigma rules to prepare
+            output_format: The output format the plan should render in (same semantics as
+                :meth:`convert`)
+
+        Returns:
+            A field export plan with a ``render(blocked_source_fields, callback=None)`` method
+        """
+        from sigma.conversion.field_export import build_field_export_plan
+
+        self.init_processing_pipeline(output_format)
+        rule_collection.resolve_rule_references()
+        return build_field_export_plan(
+            self,
+            rule_collection,
+            output_format or self.default_format,
+        )
 
     def _format_template(
         self: Self,
